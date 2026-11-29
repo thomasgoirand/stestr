@@ -199,6 +199,15 @@ class TestDynamicProgress(base.TestCase):
             "[ 3/3 (100.0%) Time: 00:00:04, ETA: ~00:00:00]", str(progress)
         )
 
+    def test_unknown_eta_without_a_recorded_start(self):
+        # No start was recorded (e.g. every start event was missed by
+        # the caller): the ETA is unknown instead of a TypeError.
+        progress = subunit_trace.DynamicProgress(312)
+        progress.record_stop(dt(2026, 11, 26, 10, 0, 1, tzinfo=UTC))
+        self.assertEqual(
+            "[ 1/312 (0.3%) Time: unknown, ETA: unknown]", str(progress)
+        )
+
 
 class TestDynamicProgressInTrace(base.TestCase):
     def setUp(self):
@@ -296,6 +305,53 @@ class TestDynamicProgressInTrace(base.TestCase):
                 "[ 1/2 (50.0%) Time: 00:00:01, ETA: ~00:00:01] testA",
                 "[ 2/2 (100.0%) Time: 00:00:04, ETA: ~00:00:00] testB",
             ],
+            out.getvalue().splitlines(),
+        )
+
+    def test_progress_reporter_seeds_elapsed_on_a_fixture_start(self):
+        # The start event of a synthetic setUpClass/tearDownClass test
+        # arrives as a None status instead of "inprogress": it must
+        # still seed the elapsed time, else the first completed fixture
+        # skip of a run (e.g. an enforce_scope RBAC skip) computed an
+        # ETA from a None elapsed time and crashed the whole run.
+        progress = subunit_trace.DynamicProgress(2)
+        out = io.StringIO()
+        reporter = subunit_trace.DynamicProgressReporter(progress, stream=out)
+        reporter.status(
+            test_id="setUpClass (testA)",
+            test_status=None,
+            runnable=True,
+            timestamp=dt(2026, 11, 26, 10, 0, 0, tzinfo=UTC),
+        )
+        reporter.status(
+            test_id="setUpClass (testA)",
+            test_status="skip",
+            timestamp=dt(2026, 11, 26, 10, 0, 1, tzinfo=UTC),
+        )
+        self.assertEqual(
+            ["[ 1/2 (50.0%) Time: 00:00:01, ETA: ~00:00:01] setUpClass (testA)"],
+            out.getvalue().splitlines(),
+        )
+
+    def test_progress_reporter_ignores_non_test_events(self):
+        # File events (e.g. the import errors of a worker) are not test
+        # starts: they must not seed the elapsed time.
+        progress = subunit_trace.DynamicProgress(1)
+        out = io.StringIO()
+        reporter = subunit_trace.DynamicProgressReporter(progress, stream=out)
+        reporter.status(
+            test_id=None,
+            runnable=False,
+            file_name="import errors",
+            timestamp=dt(2026, 11, 26, 10, 0, 0, tzinfo=UTC),
+        )
+        reporter.status(
+            test_id="testA",
+            test_status="success",
+            timestamp=dt(2026, 11, 26, 10, 0, 1, tzinfo=UTC),
+        )
+        self.assertEqual(
+            ["[ 1/1 (100.0%) Time: unknown, ETA: ~00:00:00] testA"],
             out.getvalue().splitlines(),
         )
 

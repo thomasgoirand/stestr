@@ -113,6 +113,10 @@ class DynamicProgress:
             return "unknown"
         if done >= self.total_tests:
             return "~00:00:00"
+        if elapsed is None:
+            # No start was recorded (e.g. every start event was missed
+            # by the caller): an ETA cannot be extrapolated.
+            return "unknown"
         return _format_progress_duration(elapsed / done * (self.total_tests - done))
 
     def __str__(self):
@@ -159,7 +163,12 @@ class DynamicProgressReporter(testtools.StreamResult):
         route_code=None,
         timestamp=None,
     ):
-        if test_status == "inprogress":
+        if test_status == "inprogress" or (test_status is None and runnable):
+            # A start event arrives as "inprogress" for a regular test,
+            # but as None for the synthetic setUpClass/tearDownClass
+            # fixtures: seed the elapsed time for both, else the first
+            # completed fixture skip computes an ETA from a None
+            # elapsed time and crashes the run.
             self._progress.record_start(timestamp)
         elif test_status in _PROGRESS_FINAL_STATUSES:
             self._progress.record_stop(timestamp)
