@@ -16,6 +16,7 @@
 
 """Trace a subunit stream in reasonable detail and high accuracy."""
 import argparse
+import datetime
 import functools
 import os
 import re
@@ -68,66 +69,85 @@ class DynamicProgress:
     completed tests to the remaining ones, e.g.
     ``[ 42/312 (13.5%) Time: 00:00:33, ETA: ~00:08:53]``.
 
-    The numbers are computed from the completion timestamps the subunit
-    stream carries, so the annotation needs no shared state with the
-    workers of the run. The elapsed time and the ETA are unknown until a
+    The elapsed time is the wall clock time measured by the parent
+    process since the beginning of the run: the completion timestamps
+    the test results carry reflect the moment the workers ran the
+    tests, and with many workers the tests complete much faster than
+    the parent renders their results, so a timestamp-derived elapsed
+    time would lag behind the wall clock. The ETA is unknown until a
     first test completed.
 
     :param int total_tests: The total number of tests scheduled for the
         run.
+    :param completed: An optional object with a ``value`` attribute, the
+        number of tests the workers of the run actually completed
+        (shared with the workers by the dynamic scheduler). When given,
+        it is the number the annotation displays: the results this
+        process renders lag behind the workers when it is slower than
+        them. When it is not given, the completed tests are counted
+        from the results rendered here.
+    :param clock: A callable returning the current time as a
+        datetime.datetime, used to measure the elapsed time of the run.
+        Defaults to the system clock. Only meant to be overridden by
+        the tests.
     """
 
-    def __init__(self, total_tests):
+    def __init__(self, total_tests, completed=None, clock=None):
         self.total_tests = total_tests
+        self._completed = completed
         self.done = 0
-        self.start_time = None
-        self.last_time = None
+        self._clock = clock if clock is not None else datetime.datetime.now
+        self._start = self._clock()
 
-    def record_start(self, timestamp=None):
-        """Account the start timestamp of a test of the run."""
-        if timestamp is not None and (
-            self.start_time is None or timestamp < self.start_time
-        ):
-            self.start_time = timestamp
+    @property
+    def completed_tests(self):
+        if self._completed is not None:
+            return self._completed.value
+        return self.done
 
-    def record_stop(self, timestamp=None):
-        """Account a completed test and its completion timestamp."""
-        if timestamp is not None:
-            self.last_time = timestamp
+    def record_stop(self):
+        """Account a completed test."""
         self.done += 1
 
-    def elapsed_time(self):
-        """Render the time elapsed since the first test started."""
-        if self.start_time is None or self.last_time is None:
-            return "unknown"
-        return _format_elapsed_seconds(
-            (self.last_time - self.start_time).total_seconds()
-        )
+    def _elapsed_seconds(self, now):
+        """Return the seconds elapsed since the beginning of the run."""
+        return (now - self._start).total_seconds()
 
-    def eta(self):
-        elapsed = None
-        if self.start_time is not None and self.last_time is not None:
-            elapsed = (self.last_time - self.start_time).total_seconds()
-        done = min(max(self.done, 0), self.total_tests)
+    def _eta(self, now):
+        elapsed = self._elapsed_seconds(now)
+        done = min(max(self.completed_tests, 0), self.total_tests)
         if not self.total_tests or not done:
             return "unknown"
         if done >= self.total_tests:
             return "~00:00:00"
-        if elapsed is None:
-            # No start was recorded (e.g. every start event was missed
-            # by the caller): an ETA cannot be extrapolated.
+        if elapsed <= 0:
+            # The clock did not move since the beginning of the run
+            # (e.g. a test clock advancing by steps of zero): an ETA
+            # cannot be extrapolated.
             return "unknown"
         return _format_progress_duration(elapsed / done * (self.total_tests - done))
 
+    def elapsed_time(self):
+        """Render the time elapsed since the beginning of the run."""
+        return _format_elapsed_seconds(self._elapsed_seconds(self._clock()))
+
+    def eta(self):
+        """Render the estimated time remaining to the end of the run."""
+        return self._eta(self._clock())
+
     def __str__(self):
-        done = min(max(self.done, 0), self.total_tests)
+        # The clock is read once per rendering, so that the elapsed
+        # time and the ETA of one line agree even on a clock that
+        # advances at every call.
+        now = self._clock()
+        done = min(max(self.completed_tests, 0), self.total_tests)
         percent = 100.0 * done / self.total_tests if self.total_tests else 100.0
         return "[ %d/%d (%.1f%%) Time: %s, ETA: %s]" % (
             done,
             self.total_tests,
             percent,
-            self.elapsed_time(),
-            self.eta(),
+            _format_elapsed_seconds(self._elapsed_seconds(now)),
+            self._eta(now),
         )
 
 
@@ -163,15 +183,8 @@ class DynamicProgressReporter(testtools.StreamResult):
         route_code=None,
         timestamp=None,
     ):
-        if test_status == "inprogress" or (test_status is None and runnable):
-            # A start event arrives as "inprogress" for a regular test,
-            # but as None for the synthetic setUpClass/tearDownClass
-            # fixtures: seed the elapsed time for both, else the first
-            # completed fixture skip computes an ETA from a None
-            # elapsed time and crashes the run.
-            self._progress.record_start(timestamp)
-        elif test_status in _PROGRESS_FINAL_STATUSES:
-            self._progress.record_stop(timestamp)
+        if test_status in _PROGRESS_FINAL_STATUSES:
+            self._progress.record_stop()
             self._stream.write("%s %s\n" % (self._progress, test_id))
             self._stream.flush()
 
@@ -366,15 +379,10 @@ def show_outcome(
 
     # The progress annotation of a dynamic scheduler run, displayed at
     # the beginning of every test line: the test on the line is counted
-    # as completed, and the start timestamps of the tests bound the
-    # elapsed time of the run.
+    # as completed, and the elapsed time of the run is measured on the
+    # clock of the parent process.
     if progress is not None:
-        timestamps = test.get("timestamps") or []
-        if timestamps:
-            progress.record_start(timestamps[0])
-            progress.record_stop(timestamps[-1])
-        else:
-            progress.record_stop(None)
+        progress.record_stop()
     annotation = "%s " % progress if progress is not None else ""
 
     for color in [colorizer.AnsiColorizer, colorizer.NullColorizer]:

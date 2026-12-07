@@ -917,6 +917,14 @@ def _run_tests(
                 dynamic_progress_total=(
                     getattr(cmd, "_total_tests", None) if cmd.dynamic_progress else None
                 ),
+                # The number of tests the workers actually completed,
+                # shared with them by the fixture: the results this
+                # process renders lag behind the workers when it is
+                # slower than them, and the progress annotation must
+                # display how many tests really completed.
+                dynamic_progress_completed=(
+                    getattr(cmd, "_tests_done", None) if cmd.dynamic_progress else None
+                ),
                 # The number of worker streams, so that the worker
                 # prefix of each result line is right-aligned on the
                 # width of the largest worker number.

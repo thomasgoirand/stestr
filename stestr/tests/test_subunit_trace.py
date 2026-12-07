@@ -148,65 +148,145 @@ and likely segfaulted or crashed Python:
         self.assertEqual(stderr.read(), expected)
 
 
+class _TickClock:
+    """A clock advancing by a fixed number of seconds at every call.
+
+    The DynamicProgress of a test reads it once at its construction
+    (that value is the beginning of the run) and once per rendered
+    line, so the elapsed time of the first rendered line is the step,
+    the one of the second line twice the step, and so on.
+    """
+
+    def __init__(self, start, step):
+        self.now = start
+        self.step = timedelta(seconds=step)
+
+    def __call__(self):
+        value = self.now
+        self.now += self.step
+        return value
+
+
+class _FakeSharedCounter:
+    """A stand-in for the multiprocessing.Value shared with the workers."""
+
+    def __init__(self, value):
+        self.value = value
+
+
 class TestDynamicProgress(base.TestCase):
-    def test_unknown_before_first_completion(self):
-        # The ETA is unknown until a first test completed.
-        progress = subunit_trace.DynamicProgress(312)
-        self.assertEqual(
-            "[ 0/312 (0.0%) Time: unknown, ETA: unknown]", str(progress)
+    def test_elapsed_before_first_completion(self):
+        # The elapsed time is the wall clock time of the run, displayed
+        # from the start; only the ETA is unknown until a first test
+        # completed.
+        progress = subunit_trace.DynamicProgress(
+            312, clock=_TickClock(dt(2026, 11, 26, 10, 0, 0), 5)
         )
+        self.assertEqual("[ 0/312 (0.0%) Time: 00:00:05, ETA: unknown]", str(progress))
 
     def test_mid_run(self):
-        # 42 done tests over 312, 83s elapsed since the first test
-        # started: the ETA extrapolates the average duration of the done
-        # tests to the 270 remaining ones.
-        progress = subunit_trace.DynamicProgress(312)
-        start = dt(2026, 11, 26, 10, 0, 0, tzinfo=UTC)
-        progress.record_start(start)
+        # 42 done tests over 312, 83s elapsed since the beginning of
+        # the run: the ETA extrapolates the average wall clock duration
+        # of the done tests to the 270 remaining ones.
+        progress = subunit_trace.DynamicProgress(
+            312, clock=_TickClock(dt(2026, 11, 26, 10, 0, 0), 83)
+        )
         for i in range(42):
-            progress.record_stop(start + timedelta(seconds=83.0 * (i + 1) / 42))
+            progress.record_stop()
         self.assertEqual(
             "[ 42/312 (13.5%) Time: 00:01:23, ETA: ~00:08:53]", str(progress)
         )
 
     def test_completion(self):
-        progress = subunit_trace.DynamicProgress(312)
-        start = dt(2026, 11, 26, 10, 0, 0, tzinfo=UTC)
-        progress.record_start(start)
+        progress = subunit_trace.DynamicProgress(
+            312, clock=_TickClock(dt(2026, 11, 26, 10, 0, 0), 600)
+        )
         for i in range(312):
-            progress.record_stop(start + timedelta(seconds=600.0 * (i + 1) / 312))
+            progress.record_stop()
         self.assertEqual(
             "[ 312/312 (100.0%) Time: 00:10:00, ETA: ~00:00:00]", str(progress)
         )
 
     def test_rounds_the_percentage(self):
-        progress = subunit_trace.DynamicProgress(3)
-        start = dt(2026, 11, 26, 10, 0, 0, tzinfo=UTC)
-        progress.record_start(start)
-        progress.record_stop(start)
-        progress.record_stop(start + timedelta(seconds=9))
-        self.assertEqual(
-            "[ 2/3 (66.7%) Time: 00:00:09, ETA: ~00:00:04]", str(progress)
+        progress = subunit_trace.DynamicProgress(
+            3, clock=_TickClock(dt(2026, 11, 26, 10, 0, 0), 9)
         )
+        progress.record_stop()
+        progress.record_stop()
+        self.assertEqual("[ 2/3 (66.7%) Time: 00:00:09, ETA: ~00:00:04]", str(progress))
 
     def test_clamps_out_of_range_counts(self):
-        progress = subunit_trace.DynamicProgress(3)
-        start = dt(2026, 11, 26, 10, 0, 0, tzinfo=UTC)
-        progress.record_start(start)
+        progress = subunit_trace.DynamicProgress(
+            3, clock=_TickClock(dt(2026, 11, 26, 10, 0, 0), 4)
+        )
         for i in range(5):
-            progress.record_stop(start + timedelta(seconds=i))
+            progress.record_stop()
         self.assertEqual(
             "[ 3/3 (100.0%) Time: 00:00:04, ETA: ~00:00:00]", str(progress)
         )
 
-    def test_unknown_eta_without_a_recorded_start(self):
-        # No start was recorded (e.g. every start event was missed by
-        # the caller): the ETA is unknown instead of a TypeError.
-        progress = subunit_trace.DynamicProgress(312)
-        progress.record_stop(dt(2026, 11, 26, 10, 0, 1, tzinfo=UTC))
-        self.assertEqual(
-            "[ 1/312 (0.3%) Time: unknown, ETA: unknown]", str(progress)
+    def test_unknown_eta_when_the_clock_did_not_move(self):
+        # A clock that did not move since the beginning of the run
+        # leaves nothing to extrapolate from: the ETA is unknown
+        # instead of a zero or negative value.
+        progress = subunit_trace.DynamicProgress(
+            312, clock=_TickClock(dt(2026, 11, 26, 10, 0, 0), 0)
         )
+        progress.record_stop()
+        self.assertEqual("[ 1/312 (0.3%) Time: 00:00:00, ETA: unknown]", str(progress))
+
+    def test_displays_the_shared_completed_counter(self):
+        # When the dynamic scheduler shares its counter of completed
+        # tests, it is the number displayed: the results this process
+        # renders lag behind the workers when it is slower than them,
+        # and the workers alone know what really completed.
+        progress = subunit_trace.DynamicProgress(
+            312,
+            completed=_FakeSharedCounter(42),
+            clock=_TickClock(dt(2026, 11, 26, 10, 0, 0), 83),
+        )
+        self.assertEqual(
+            "[ 42/312 (13.5%) Time: 00:01:23, ETA: ~00:08:53]", str(progress)
+        )
+
+    def test_the_rendered_results_do_not_move_the_shared_counter(self):
+        # The results rendered by this process are accounted separately
+        # (record_stop): a scenario-based test reports several results
+        # for one scheduled test, and the rendered count must never leak
+        # into the displayed number of completed tests.
+        progress = subunit_trace.DynamicProgress(
+            312,
+            completed=_FakeSharedCounter(42),
+            clock=_TickClock(dt(2026, 11, 26, 10, 0, 0), 83),
+        )
+        for i in range(10):
+            progress.record_stop()
+        self.assertEqual(
+            "[ 42/312 (13.5%) Time: 00:01:23, ETA: ~00:08:53]", str(progress)
+        )
+
+    def test_clamps_the_shared_completed_counter(self):
+        # The counter is expected to stay below the scheduled total, but
+        # a rendering must never display more tests than scheduled.
+        progress = subunit_trace.DynamicProgress(
+            3,
+            completed=_FakeSharedCounter(999),
+            clock=_TickClock(dt(2026, 11, 26, 10, 0, 0), 4),
+        )
+        self.assertEqual(
+            "[ 3/3 (100.0%) Time: 00:00:04, ETA: ~00:00:00]", str(progress)
+        )
+
+    def test_counts_the_rendered_results_without_shared_counter(self):
+        # Without a shared counter (e.g. the load of a subunit stream),
+        # the completed tests are counted from the results rendered
+        # here, like before.
+        progress = subunit_trace.DynamicProgress(
+            3, clock=_TickClock(dt(2026, 11, 26, 10, 0, 0), 9)
+        )
+        progress.record_stop()
+        progress.record_stop()
+        self.assertEqual("[ 2/3 (66.7%) Time: 00:00:09, ETA: ~00:00:04]", str(progress))
 
 
 class TestDynamicProgressInTrace(base.TestCase):
@@ -248,16 +328,18 @@ class TestDynamicProgressInTrace(base.TestCase):
         stdin = io.TextIOWrapper(io.BufferedReader(self._two_test_stream()))
         raw = io.BytesIO()
         out = io.TextIOWrapper(raw)
-        returncode = subunit_trace.trace(
-            stdin, out, progress=subunit_trace.DynamicProgress(2)
+        progress = subunit_trace.DynamicProgress(
+            2, clock=_TickClock(dt(2026, 11, 26, 10, 0, 0), 2)
         )
+        returncode = subunit_trace.trace(stdin, out, progress=progress)
         out.flush()
         self.assertEqual(1, returncode)
         # The annotation stands at the beginning of the line, between
         # the worker and the test id, on passing and failing tests
-        # alike.
+        # alike, and the elapsed time of the run grows from one line to
+        # the next.
         self.assertIn(
-            "[ 1/2 (50.0%) Time: 00:00:01, ETA: ~00:00:01] testA",
+            "[ 1/2 (50.0%) Time: 00:00:02, ETA: ~00:00:02] testA",
             raw.getvalue().decode(),
         )
         self.assertIn(
@@ -277,7 +359,9 @@ class TestDynamicProgressInTrace(base.TestCase):
     def test_progress_reporter(self):
         # On the raw subunit stream path the same annotation is written
         # to stderr for every completed test.
-        progress = subunit_trace.DynamicProgress(2)
+        progress = subunit_trace.DynamicProgress(
+            2, clock=_TickClock(dt(2026, 11, 26, 10, 0, 0), 2)
+        )
         out = io.StringIO()
         reporter = subunit_trace.DynamicProgressReporter(progress, stream=out)
         reporter.status(
@@ -302,19 +386,20 @@ class TestDynamicProgressInTrace(base.TestCase):
         )
         self.assertEqual(
             [
-                "[ 1/2 (50.0%) Time: 00:00:01, ETA: ~00:00:01] testA",
+                "[ 1/2 (50.0%) Time: 00:00:02, ETA: ~00:00:02] testA",
                 "[ 2/2 (100.0%) Time: 00:00:04, ETA: ~00:00:00] testB",
             ],
             out.getvalue().splitlines(),
         )
 
-    def test_progress_reporter_seeds_elapsed_on_a_fixture_start(self):
-        # The start event of a synthetic setUpClass/tearDownClass test
-        # arrives as a None status instead of "inprogress": it must
-        # still seed the elapsed time, else the first completed fixture
-        # skip of a run (e.g. an enforce_scope RBAC skip) computed an
-        # ETA from a None elapsed time and crashed the whole run.
-        progress = subunit_trace.DynamicProgress(2)
+    def test_progress_reporter_ignores_start_events(self):
+        # The start event of a test arrives as "inprogress", and the one
+        # of a synthetic setUpClass/tearDownClass fixture as a None
+        # status: both are ignored, only the final statuses count a
+        # test as done.
+        progress = subunit_trace.DynamicProgress(
+            2, clock=_TickClock(dt(2026, 11, 26, 10, 0, 0), 1)
+        )
         out = io.StringIO()
         reporter = subunit_trace.DynamicProgressReporter(progress, stream=out)
         reporter.status(
@@ -323,6 +408,7 @@ class TestDynamicProgressInTrace(base.TestCase):
             runnable=True,
             timestamp=dt(2026, 11, 26, 10, 0, 0, tzinfo=UTC),
         )
+        self.assertEqual([], out.getvalue().splitlines())
         reporter.status(
             test_id="setUpClass (testA)",
             test_status="skip",
@@ -335,8 +421,10 @@ class TestDynamicProgressInTrace(base.TestCase):
 
     def test_progress_reporter_ignores_non_test_events(self):
         # File events (e.g. the import errors of a worker) are not test
-        # starts: they must not seed the elapsed time.
-        progress = subunit_trace.DynamicProgress(1)
+        # completions: they must not count a test as done.
+        progress = subunit_trace.DynamicProgress(
+            1, clock=_TickClock(dt(2026, 11, 26, 10, 0, 0), 1)
+        )
         out = io.StringIO()
         reporter = subunit_trace.DynamicProgressReporter(progress, stream=out)
         reporter.status(
@@ -351,7 +439,7 @@ class TestDynamicProgressInTrace(base.TestCase):
             timestamp=dt(2026, 11, 26, 10, 0, 1, tzinfo=UTC),
         )
         self.assertEqual(
-            ["[ 1/1 (100.0%) Time: unknown, ETA: ~00:00:00] testA"],
+            ["[ 1/1 (100.0%) Time: 00:00:01, ETA: ~00:00:00] testA"],
             out.getvalue().splitlines(),
         )
 
@@ -359,13 +447,14 @@ class TestDynamicProgressInTrace(base.TestCase):
         stdin = io.TextIOWrapper(io.BufferedReader(self._two_test_stream()))
         raw = io.BytesIO()
         out = io.TextIOWrapper(raw)
-        returncode = subunit_trace.trace(
-            stdin, out, progress=subunit_trace.DynamicProgress(2), worker_count=12
+        progress = subunit_trace.DynamicProgress(
+            2, clock=_TickClock(dt(2026, 11, 26, 10, 0, 0), 2)
         )
+        returncode = subunit_trace.trace(stdin, out, progress=progress, worker_count=12)
         out.flush()
         self.assertEqual(1, returncode)
         self.assertIn(
-            "{ 0} [ 1/2 (50.0%) Time: 00:00:01, ETA: ~00:00:01] testA",
+            "{ 0} [ 1/2 (50.0%) Time: 00:00:02, ETA: ~00:00:02] testA",
             raw.getvalue().decode(),
         )
 

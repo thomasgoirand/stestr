@@ -185,6 +185,7 @@ def load(
     all_attachments=False,
     show_binary_attachments=False,
     dynamic_progress_total=None,
+    dynamic_progress_completed=None,
     worker_count=1,
 ):
     """Load subunit streams into a repository
@@ -223,6 +224,12 @@ def load(
     :param int worker_count: The number of worker streams of the run, so
         that the worker prefix of each result line is right-aligned on
         the width of the largest worker number.
+    :param dynamic_progress_completed: An optional object with a
+        ``value`` attribute, the number of tests the workers of the run
+        actually completed (shared with the workers by the dynamic
+        scheduler). When given, the progress annotation displays it
+        instead of counting the results this process rendered, which
+        lag behind the workers when they are slower than them.
 
     :return return_code: The exit code for the command. 0 for success and > 0
         for failures.
@@ -296,6 +303,7 @@ def load(
                 all_attachments,
                 show_binary_attachments,
                 dynamic_progress_total,
+                dynamic_progress_completed,
                 worker_count,
             )
             if result or retval:
@@ -317,6 +325,7 @@ def load(
             all_attachments,
             show_binary_attachments,
             dynamic_progress_total,
+            dynamic_progress_completed,
             worker_count,
         )
 
@@ -336,10 +345,13 @@ def _load_case(
     all_attachments,
     show_binary_attachments,
     dynamic_progress_total=None,
+    dynamic_progress_completed=None,
     worker_count=1,
 ):
     progress = (
-        subunit_trace.DynamicProgress(dynamic_progress_total)
+        subunit_trace.DynamicProgress(
+            dynamic_progress_total, completed=dynamic_progress_completed
+        )
         if dynamic_progress_total
         else None
     )

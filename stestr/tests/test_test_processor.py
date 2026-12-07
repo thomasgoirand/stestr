@@ -477,11 +477,15 @@ class TestDynamicWorker(base.TestCase):
         ".TestTestProcessorFixture.test_start_process_linux"
     )
 
-    def _run_worker(self, job_queue, test_path=None, top_dir=None):
+    def _run_worker(self, job_queue, test_path=None, top_dir=None, tests_done=None):
         ctx = multiprocessing.get_context("spawn")
         read_conn, write_conn = ctx.Pipe(False)
         test_processor._dynamic_worker(
-            job_queue, write_conn, test_path=test_path, top_dir=top_dir
+            job_queue,
+            write_conn,
+            test_path=test_path,
+            top_dir=top_dir,
+            tests_done=tests_done,
         )
         write_conn.close()
         return _read_connection_output(read_conn)
@@ -528,6 +532,48 @@ class TestDynamicWorker(base.TestCase):
             "test_leaky.TestLeakyStdout.test_ok",
         )
 
+    def _write_multiplying_module(self):
+        """Write a temp module whose test reports several results.
+
+        Like testscenarios' WithScenarios tests, the test multiplies at
+        run time into one result per scenario, each with a suffixed id:
+        the discovery and the listing see one test, the run reports
+        several. The number of results rendered by the parent therefore
+        exceeds the number of tests scheduled, which the progress
+        counter of the parent must not be confused by.
+
+        Returns the top dir and the id of the multiplying test.
+        """
+        top_dir = self.useFixture(fixtures.TempDir()).path
+        # The worker runs in this process (see _run_worker): the module
+        # imported by its discovery must be dropped from sys.modules, or
+        # a second temp module with the same name would fail to import.
+        self.addCleanup(sys.modules.pop, "test_multiply", None)
+        multiply_test = os.path.join(top_dir, "test_multiply.py")
+        with open(multiply_test, "w") as f:
+            f.write(
+                "import unittest\n"
+                "from testtools.testcase import clone_test_with_new_id\n"
+                "\n"
+                "\n"
+                "class MultiplyTest(unittest.TestCase):\n"
+                "    scenarios = ['a', 'b']\n"
+                "\n"
+                "    def test_multiply(self):\n"
+                "        pass\n"
+                "\n"
+                "    def run(self, result=None):\n"
+                "        if not self.scenarios:\n"
+                "            return super().run(result)\n"
+                "        for suffix in self.scenarios:\n"
+                "            clone = clone_test_with_new_id(\n"
+                "                self, '%s(%s)' % (self.id(), suffix)\n"
+                "            )\n"
+                "            clone.scenarios = None\n"
+                "            clone.run(result)\n"
+            )
+        return top_dir, "test_multiply.MultiplyTest.test_multiply"
+
     def test_dynamic_worker_exits_on_sentinel(self):
         job_queue = queue.Queue()
         job_queue.put(None)
@@ -543,6 +589,29 @@ class TestDynamicWorker(base.TestCase):
         statuses = {test["id"]: test["status"] for test in tests}
         self.assertIn(self._test_id, statuses)
         self.assertEqual("success", statuses[self._test_id])
+
+    def test_dynamic_worker_counts_scheduled_tests_not_results(self):
+        # A test that multiplies at run time (e.g. a scenario-based
+        # test) reports one result per scenario, while the discovery
+        # and the listing saw one test. The shared counter of completed
+        # tests counts the tests scheduled, not the results rendered:
+        # it must not overshoot the total the parent scheduled.
+        top_dir, test_id = self._write_multiplying_module()
+        tests_done = multiprocessing.Value("i", 0)
+        job_queue = queue.Queue()
+        job_queue.put([test_id])
+        job_queue.put(None)
+        out = self._run_worker(
+            job_queue, test_path=top_dir, top_dir=top_dir, tests_done=tests_done
+        )
+        tests = _parse_subunit_output(out)
+        results = [t for t in tests if t["status"] != "exists"]
+        # Two results rendered for the two scenarios of the one
+        # scheduled test.
+        self.assertEqual(2, len(results))
+        # The counter accounts the one scheduled test, not the two
+        # results the parent will render.
+        self.assertEqual(1, tests_done.value)
 
     def test_dynamic_worker_sentinel_after_tests(self):
         # A worker must exit cleanly when it receives the sentinel, even if
@@ -912,6 +981,19 @@ class TestProcessorDynamicRun(base.TestCase):
         fixture = self._get_dynamic_fixture([self._test_id])
         fixture.run_tests()
         self.assertEqual(1, fixture._total_tests)
+
+    def test_dynamic_run_exposes_completed_tests(self):
+        # The number of tests the workers completed is shared with the
+        # parent, which displays it in the progress annotation: the
+        # results it renders lag behind the workers, and a test that
+        # multiplies at run time (e.g. a scenario-based test) reports
+        # more results than scheduled tests.
+        fixture = self._get_dynamic_fixture([self._test_id])
+        workers = fixture.run_tests()
+        for worker in workers:
+            worker["proc"].join()
+            self.assertEqual(0, worker["proc"].exitcode)
+        self.assertEqual(1, fixture._tests_done.value)
 
     def test_dynamic_run_workers_stay_silent(self):
         # The results of the workers only go to their subunit stream:

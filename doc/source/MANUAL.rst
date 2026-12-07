@@ -536,14 +536,18 @@ While a dynamic run is in progress, and with the ``--dynamic-progress``
 option, every test line of the run output is annotated with the progress
 of the run: the number of tests already completed (the test on the line
 included), the corresponding percentage, the time elapsed since the
-first test started and a rough ETA extrapolating the average duration
-of the completed tests to the remaining ones::
+beginning of the run, as measured by the parent process, and a rough
+ETA extrapolating the average wall clock duration of the completed
+tests to the remaining ones::
 
     {3} [ 42/312 (13.5%) Time: 00:00:33, ETA: ~00:08:53] mypackage.tests.test_foo [0.012s] ... ok
 
-The display is off by default. The elapsed time and the ETA are computed
-from the timestamps the test results carry, so they stay unknown until a
-first test has completed, and the ETA is only a rough estimate. On a
+The display is off by default. The elapsed time is measured on the
+clock of the parent process, not from the timestamps the test results
+carry: with many workers, the tests complete much faster than their
+results are rendered, so a timestamp-derived elapsed time would lag
+behind the wall clock. The ETA stays unknown until a first test has
+completed, and is only a rough estimate. On a
 ``--subunit`` output, where the test lines are rendered by the consumer
 of the stream, the same annotation is written to stderr for every
 completed test instead, interleaved with the output of the pipeline.

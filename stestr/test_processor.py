@@ -303,6 +303,7 @@ def _dynamic_worker(
     groups_done=None,
     report_missing_ids=True,
     errors_reported=None,
+    tests_done=None,
 ):
     """Run the groups of test ids from a queue until the sentinel.
 
@@ -335,6 +336,11 @@ def _dynamic_worker(
     :param groups_done: A multiprocessing.Value shared with the parent
         process, incremented after every completed group of tests.
         Optional.
+    :param tests_done: A multiprocessing.Value shared with the parent
+        process, incremented with the size of every completed group of
+        tests, so that the parent can display how many tests have
+        actually been completed (the results it renders lag behind the
+        workers when they are slower than them). Optional.
     :param bool report_missing_ids: Report the test ids of a group that
         the discovery of the worker did not find as failed tests. On by
         default. When the id list was supplied by the user (--failing or
@@ -474,6 +480,9 @@ def _dynamic_worker(
                     if groups_done is not None:
                         with groups_done.get_lock():
                             groups_done.value += 1
+                    if tests_done is not None:
+                        with tests_done.get_lock():
+                            tests_done.value += len(group)
                     continue
             else:
                 tests = [
@@ -495,6 +504,16 @@ def _dynamic_worker(
             if groups_done is not None:
                 with groups_done.get_lock():
                     groups_done.value += 1
+            if tests_done is not None:
+                with tests_done.get_lock():
+                    # Every id of the group got a final disposition: the
+                    # tests were run, and the ids missing from the
+                    # discovery were reported (or skipped, when the list
+                    # was user supplied). Count the whole group, so that
+                    # the counter lands exactly on the scheduled total
+                    # when the last group is done, even though a
+                    # scenario-based test may report several results.
+                    tests_done.value += len(group)
     finally:
         # Flush the wrapper, not sys.stdout: a test may have left a
         # replaced sys.stdout behind, and it must not break the flush of
@@ -973,11 +992,15 @@ class TestProcessorFixture(fixtures.Fixture):
             groups_done = None
             if self.dynamic_debug:
                 groups_done = context.Value("i", 0)
+            # The number of tests the workers actually completed, shared
+            # with the parent: the results the parent renders lag behind
+            # the workers when it is slower than them, so the progress
+            # annotation of the run output displays this counter instead
+            # of counting the results it rendered.
+            tests_done = context.Value("i", 0)
+            self._tests_done = tests_done
             # The total number of tests of the run, exposed for the
-            # parent to pass to the result rendering (the progress
-            # annotation of the run output is computed from the subunit
-            # stream itself, no shared counter is needed with the
-            # workers).
+            # parent to pass to the result rendering.
             self._total_tests = sum(len(group) for group in test_id_list)
             # Shared flag for the discovery import errors: the first
             # worker that hits them reports them (the workers all
@@ -1009,6 +1032,7 @@ class TestProcessorFixture(fixtures.Fixture):
                         groups_done,
                         self.report_missing_ids,
                         errors_reported,
+                        tests_done,
                     ),
                 )
                 proc.start()
