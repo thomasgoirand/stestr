@@ -10,6 +10,7 @@
 # License for the specific language governing permissions and limitations
 # under the License.
 
+import argparse
 import io
 import multiprocessing
 import os
@@ -364,6 +365,37 @@ class TestStdoutCapture(base.TestCase):
         self.assertEqual(
             [(None, "stdout", "déjà vu\n".encode("utf-8"))], events
         )
+
+    def test_fileno_raises_unsupported_operation(self):
+        # The capture has no file descriptor: like a BytesIO, it raises
+        # UnsupportedOperation (an OSError), which the probes of
+        # sys.stdout.fileno() catch and fall back from.
+        capture, buf = self._make_capture()
+        self.assertRaises(io.UnsupportedOperation, capture.fileno)
+        # Also through the text wrapper the tests see: the argparse
+        # colorize probe of Python 3.14+ calls sys.stdout.fileno().
+        wrapper = io.TextIOWrapper(capture)
+        self.assertRaises(io.UnsupportedOperation, wrapper.fileno)
+
+    def test_argparse_under_capture(self):
+        # Constructing an argparse.ArgumentParser probes
+        # sys.stdout.fileno() on Python 3.14+ (the colorized help
+        # feature): the probe only catches OSError, so a capture
+        # without fileno made every argparse construction crash with an
+        # AttributeError in the dynamic workers (135 of the 141 test
+        # failures of the swift 2.38.3-2 build: the whole TestRelinker
+        # class, and the ring_builder_analyzer module which builds its
+        # parser at import time).
+        buf = io.BytesIO()
+        capture = test_processor._StdoutCapture(v2.StreamResultToBytes(buf))
+        parent = sys.stdout
+        sys.stdout = io.TextIOWrapper(capture)
+        try:
+            parser = argparse.ArgumentParser(description="probe")
+            parser.add_argument("--probe", action="store_true")
+            parser.print_help()
+        finally:
+            sys.stdout = parent
 
     def test_write_after_close_raises(self):
         capture, buf = self._make_capture()

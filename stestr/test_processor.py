@@ -117,6 +117,16 @@ class _StdoutCapture:
     def isatty(self):
         return False
 
+    def fileno(self):
+        # The capture has no file descriptor of its own: raise the
+        # UnsupportedOperation of a BytesIO-like stream, so that probes
+        # of sys.stdout.fileno() (the argparse colorize check of
+        # Python 3.14+ does one at every ArgumentParser construction,
+        # and only catches OSError) fall back to isatty() instead of
+        # crashing with the AttributeError a missing method would
+        # raise through the text wrapper.
+        raise io.UnsupportedOperation("stdout capture has no file descriptor")
+
     @property
     def closed(self):
         return self._closed
