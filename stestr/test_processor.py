@@ -65,6 +65,90 @@ _DYNAMIC_JOIN_TIMEOUT = 5
 # The subunit test statuses that mark the end of a test. See the
 # status_mask of subunit.v2.StreamResultToBytes.
 _FINAL_TEST_STATUSES = frozenset(["success", "fail", "skip", "xfail", "uxsuccess"])
+# The captured stdout of the tests is emitted as subunit file attachment
+# packets once this many bytes are buffered: small enough to keep the
+# memory of a worker bounded behind a verbose test and its output pipe
+# drained, large enough to keep the packets of the stream few.
+_STDOUT_CAPTURE_FLUSH_BYTES = 65536
+
+
+class _StdoutCapture:
+    """The stdout of the tests of a dynamic worker, captured as frames.
+
+    The workers point the stdout of the tests at a text wrapper over
+    this object instead of at the raw subunit stream: whatever the tests
+    print is buffered here and written back to the subunit stream as
+    file attachment packets, instead of as raw non-subunit bytes
+    interleaved with the packets of the runner.
+
+    The raw interleaving is what the parser of the parent process reads
+    byte by byte (the non-subunit scan of subunit.v2 issues one read(1)
+    per byte), which throttles a whole run to the speed of that scan
+    once a project prints from its tests: the workers then block on
+    their full output pipes and the tests freeze mid-flight. The framed
+    attachments take the packet fast path of the parser instead, and
+    carry the same stdout file name with no test id, so that the parent
+    process receives exactly the same events as it did for the raw
+    bytes.
+
+    The buffered content is emitted once _STDOUT_CAPTURE_FLUSH_BYTES
+    accumulate, and on flush(): a verbose test therefore keeps its
+    output flowing to the parent without the worker ever having to
+    buffer all of it.
+    """
+
+    def __init__(self, writer, flush_bytes=_STDOUT_CAPTURE_FLUSH_BYTES):
+        self._writer = writer
+        self._flush_bytes = flush_bytes
+        self._chunks = []
+        self._size = 0
+        self._closed = False
+
+    # The file-like protocol TextIOWrapper expects from its buffer.
+    def writable(self):
+        return True
+
+    def readable(self):
+        return False
+
+    def seekable(self):
+        return False
+
+    def isatty(self):
+        return False
+
+    @property
+    def closed(self):
+        return self._closed
+
+    def close(self):
+        self.flush()
+        self._closed = True
+
+    def flush(self):
+        self._emit()
+
+    def write(self, data):
+        if self._closed:
+            raise ValueError("I/O operation on closed file")
+        if data:
+            self._chunks.append(data)
+            self._size += len(data)
+            if self._size >= self._flush_bytes:
+                self._emit()
+        return len(data)
+
+    def _emit(self):
+        if not self._chunks:
+            return
+        data = b"".join(self._chunks)
+        self._chunks = []
+        self._size = 0
+        # No test id: the file events of the captured stdout must be
+        # indistinguishable from the ones the parent process sees for
+        # the raw non-subunit bytes, so that every consumer of the
+        # stream keeps behaving the same.
+        self._writer.status(file_name="stdout", file_bytes=data)
 
 
 class _DebugStreamResult:
@@ -371,15 +455,21 @@ def _dynamic_worker(
     # the run module. Some projects derive names from it, e.g. the
     # iptables filter chains of Neutron, so present the same value here.
     sys.argv = [run.__file__]
-    # Point the worker's stdout at the subunit stream (buffered text, the
-    # same as what a subprocess runner gets) so that any output the tests
-    # write is captured in the subunit stream instead of leaking into the
-    # parent's console. The runners of the groups are bound to this
-    # wrapper object, not to sys.stdout: a test that leaves sys.stdout
-    # replaced must not redirect the results of the later groups of the
-    # worker, like the subprocess runner binds its stream once.
+    # The runners of the groups write their subunit packets through the
+    # pipe, bound to this wrapper object and not to sys.stdout: a test
+    # that leaves sys.stdout replaced must not redirect the results of
+    # the later groups of the worker, like the subprocess runner binds
+    # its stream once.
     stdout_wrapper = io.TextIOWrapper(subunit_stream)
-    sys.stdout = stdout_wrapper
+    # The stdout of the tests goes through the capture sink instead of
+    # straight into the pipe: it is written back as framed attachment
+    # packets, because the raw non-subunit bytes the parser of the
+    # parent process would otherwise scan byte by byte throttle the
+    # whole run to the speed of that scan (see _StdoutCapture).
+    stdout_capture_wrapper = io.TextIOWrapper(
+        _StdoutCapture(v2.StreamResultToBytes(subunit_stream))
+    )
+    sys.stdout = stdout_capture_wrapper
     if debug:
         if debug_stream is None:
             debug_stream = sys.stderr
@@ -515,10 +605,13 @@ def _dynamic_worker(
                     # scenario-based test may report several results.
                     tests_done.value += len(group)
     finally:
-        # Flush the wrapper, not sys.stdout: a test may have left a
-        # replaced sys.stdout behind, and it must not break the flush of
-        # the results at exit.
+        # Flush the wrappers, not sys.stdout: a test may have left a
+        # replaced sys.stdout behind, and it must not break the flush
+        # of the results at exit. The capture is flushed (and closed)
+        # first, so that its last attachment packets are written to the
+        # stream before it is closed.
         stdout_wrapper.flush()
+        stdout_capture_wrapper.close()
         subunit_stream.close()
         sys.stdout = parent_stdout
 

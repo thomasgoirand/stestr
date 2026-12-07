@@ -24,6 +24,7 @@ from unittest import mock
 
 import fixtures
 import subunit
+from subunit import v2
 import testtools
 
 from stestr import test_processor
@@ -96,6 +97,43 @@ def _read_connection_output(read_conn):
             break
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+def _parse_subunit_file_events(raw, non_subunit_name="stdout"):
+    """Parse a v2 stream and return its file attachment events.
+
+    Returns a list of (test_id, file_name, file_bytes) tuples, so that
+    the tests can assert on the attachments of a stream. When
+    non_subunit_name is None the parser refuses any raw non-subunit
+    byte, which the tests use to prove that a stream is made of subunit
+    packets only.
+    """
+    case = subunit.ByteStreamToStreamResult(
+        io.BytesIO(raw), non_subunit_name=non_subunit_name
+    )
+    events = []
+
+    class _Collector(testtools.StreamResult):
+        def status(self, **kwargs):
+            has_content = kwargs.get("file_bytes")
+            if kwargs.get("file_name") is not None and has_content:
+                events.append(
+                    (
+                        kwargs.get("test_id"),
+                        kwargs["file_name"],
+                        bytes(kwargs["file_bytes"]),
+                    )
+                )
+
+    result = testtools.CopyStreamResult(
+        [testtools.StreamResult(), _Collector()]
+    )
+    result.startTestRun()
+    try:
+        case.run(result)
+    finally:
+        result.stopTestRun()
+    return events
 
 
 def _make_fake_testcase():
@@ -267,6 +305,166 @@ class TestDynamicWorkerDebug(base.TestCase):
             )
         write_conn.close()
         self.assertEqual(1, groups_done.value)
+
+
+class TestStdoutCapture(base.TestCase):
+    def _make_capture(
+        self, flush_bytes=test_processor._STDOUT_CAPTURE_FLUSH_BYTES
+    ):
+        buf = io.BytesIO()
+        capture = test_processor._StdoutCapture(
+            v2.StreamResultToBytes(buf), flush_bytes=flush_bytes
+        )
+        return capture, buf
+
+    def test_content_flushed_on_demand(self):
+        capture, buf = self._make_capture()
+        capture.write(b"some output\n")
+        # Nothing is emitted before a flush: the content waits in the
+        # capture for the threshold or for the flush of the text
+        # wrapper the tests print into.
+        self.assertEqual(0, buf.tell())
+        capture.flush()
+        events = _parse_subunit_file_events(buf.getvalue())
+        self.assertEqual([(None, "stdout", b"some output\n")], events)
+
+    def test_content_flushed_at_threshold(self):
+        capture, buf = self._make_capture(flush_bytes=64)
+        capture.write(b"x" * 100)
+        # Crossing the threshold emits the buffered content on its own,
+        # so that a verbose test keeps its output flowing to the parent
+        # instead of buffering all of it in the worker.
+        events = _parse_subunit_file_events(buf.getvalue())
+        self.assertEqual([(None, "stdout", b"x" * 100)], events)
+
+    def test_chunks_are_emitted_across_packets(self):
+        capture, buf = self._make_capture(flush_bytes=64)
+        capture.write(b"x" * 40)
+        capture.write(b"x" * 40)
+        capture.write(b"y" * 20)
+        capture.flush()
+        # The threshold splits the content across packets, and the
+        # consumer of the stream concatenates them back (the file
+        # events of a test accumulate in the parent).
+        events = _parse_subunit_file_events(buf.getvalue())
+        self.assertEqual(
+            [(None, "stdout", b"x" * 80), (None, "stdout", b"y" * 20)], events
+        )
+
+    def test_text_wrapper_round_trip(self):
+        # The stdout of the tests reaches the capture through a
+        # TextIOWrapper: the printed text must round-trip into the
+        # attachments, multibyte characters included.
+        buf = io.BytesIO()
+        capture = test_processor._StdoutCapture(v2.StreamResultToBytes(buf))
+        wrapper = io.TextIOWrapper(capture)
+        wrapper.write("déjà vu\n")
+        wrapper.flush()
+        events = _parse_subunit_file_events(buf.getvalue())
+        self.assertEqual(
+            [(None, "stdout", "déjà vu\n".encode("utf-8"))], events
+        )
+
+    def test_write_after_close_raises(self):
+        capture, buf = self._make_capture()
+        capture.write(b"before close\n")
+        capture.close()
+        self.assertRaises(ValueError, capture.write, b"after close\n")
+        events = _parse_subunit_file_events(buf.getvalue())
+        self.assertEqual([(None, "stdout", b"before close\n")], events)
+
+
+@unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+class TestDynamicWorkerStdoutCapture(base.TestCase):
+    def _make_pipe(self):
+        ctx = multiprocessing.get_context("spawn")
+        return ctx.Pipe(False)
+
+    def test_captures_stdout_as_framed_attachments(self):
+        # The stdout of the tests must reach the parent as framed
+        # attachment packets, not as raw non-subunit bytes interleaved
+        # with the packets of the runner: the parser scans raw bytes one
+        # read(1) per byte, which freezes the workers behind their full
+        # output pipes on projects whose tests print. Parsing the stream
+        # of the worker with no fallback name for non-subunit content
+        # proves that it is made of packets only.
+        top_dir = self.useFixture(fixtures.TempDir()).path
+        # Discovery imports the fixture module into sys.modules; pop it
+        # so that a same-named module imported later from another
+        # directory cannot break unittest discovery.
+        self.addCleanup(sys.modules.pop, "test_printing", None)
+        with open(os.path.join(top_dir, "test_printing.py"), "w") as f:
+            f.write(
+                "import unittest\n"
+                "\n"
+                "\n"
+                "class TestPrinting(unittest.TestCase):\n"
+                "    def test_prints(self):\n"
+                "        print('déjà vu output' * 10000)\n"
+            )
+        read_conn, write_conn = self._make_pipe()
+        # The parent process reads the stream of a worker while it
+        # runs: without a concurrent reader the output of the test
+        # would fill the pipe and block the worker mid-write.
+        chunks = []
+
+        def _drain():
+            while True:
+                try:
+                    chunk = os.read(read_conn.fileno(), 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+
+        reader = threading.Thread(target=_drain)
+        reader.start()
+        job_queue = queue.Queue()
+        job_queue.put(["test_printing.TestPrinting.test_prints"])
+        job_queue.put(None)
+        test_processor._dynamic_worker(
+            job_queue,
+            write_conn,
+            test_path=top_dir,
+            top_dir=top_dir,
+        )
+        write_conn.close()
+        reader.join(timeout=30)
+        self.assertFalse(reader.is_alive())
+        out = b"".join(chunks)
+        # A stream of packets only: any raw non-subunit byte would make
+        # the parser raise here.
+        case = subunit.ByteStreamToStreamResult(
+            io.BytesIO(out), non_subunit_name=None
+        )
+        tests = []
+        events = []
+
+        class _Collector(testtools.StreamResult):
+            def status(self, **kwargs):
+                has_content = kwargs.get("file_bytes")
+                if kwargs.get("file_name") == "stdout" and has_content:
+                    events.append(kwargs)
+
+        outcomes = testtools.StreamToDict(tests.append)
+        result = testtools.CopyStreamResult([outcomes, _Collector()])
+        result.startTestRun()
+        try:
+            case.run(result)
+        finally:
+            result.stopTestRun()
+        statuses = {test["id"]: test["status"] for test in tests}
+        self.assertEqual(
+            "success", statuses["test_printing.TestPrinting.test_prints"]
+        )
+        content = b"".join(bytes(event["file_bytes"]) for event in events)
+        self.assertIn("déjà vu output".encode("utf-8"), content)
+        # The captured stdout carries no test id, like the raw
+        # non-subunit bytes it replaces: the consumers of the parent
+        # process keep seeing the same events.
+        attributed = [event["test_id"] for event in events if event["test_id"]]
+        self.assertEqual([], attributed)
 
 
 class _FakeWorkerProc:
