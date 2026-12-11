@@ -544,6 +544,16 @@ instead of individual tests. Options the dynamic scheduler cannot honor
 ``--pdb`` and ``--worker-file``) are rejected instead of being silently
 ignored. A concurrency of 1 degenerates to the classic serial runner.
 
+The test tree is discovered once per run, in the parent process, which
+reports the progress of that discovery on stderr (one ``Discovering
+tests: N`` line every 5 seconds, and the total with the elapsed time
+when it completes). The workers are then forked from the parent and
+inherit the discovered tests through copy-on-write, so no worker
+imports the tree again. On a platform without ``fork``, or with the
+``STESTR_DYNAMIC_NO_FORK`` environment variable set, the workers are
+spawned instead and each one discovers the tree itself, like the
+runner subprocesses of the classic scheduler do.
+
 While a dynamic run is in progress, and with the ``--dynamic-progress``
 option, every test line of the run output is annotated with the progress
 of the run: the number of tests already completed (the test on the line
