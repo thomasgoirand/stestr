@@ -379,6 +379,18 @@ command. For instance, the tests that ``stestr run myfilter`` will run are
 shown by ``stestr list myfilter``. As with the run command, arguments to list
 are used to regex filter the tests.
 
+Discovering a large test tree imports every test module, and some modules
+are slow to import, so a discovery can stay silent for a long time. When
+the discovery takes more than 5 seconds, its progress is reported on
+stderr, one complete line per tick, with the total when it completes::
+
+  Discovering tests: 0
+  Discovering tests: 1024
+  Discovering tests: 6412.
+  Discovered 6412 tests in 63 seconds.
+
+A discovery that completes faster than that stays silent.
+
 Parallel testing
 ----------------
 
